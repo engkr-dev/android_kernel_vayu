@@ -1,0 +1,245 @@
+name: Build WeSuite Vayu Kernel (KSU-Next + SUSFS + engkr_tracer)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: "Fork branch to build (RECOMMENDED: 16-ksu = KSU-Next + SUSFS v2.3.0; fallback: 16-miui-ksu = MIUI/A11 vendor KSU-Next + SUSFS v2.0.0; or 17-ksu = vanilla KSU + SUSFS v2.4.0)"
+        required: true
+        default: "16-ksu"
+        type: choice
+        options:
+          - "16-ksu"
+          - "16-miui-ksu"
+          - "17-ksu"
+      localversion_tag:
+        description: "Kernel LOCALVERSION suffix"
+        required: false
+        default: "-WeSuite-Vayu-P4"
+        type: string
+      disable_lto_for_speed:
+        description: "Disable Clang ThinLTO for faster first test build (~8m vs ~20m)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build-vayu-kernel:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Maximize Build Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout Target Kernel Branch (With Submodules)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_branch }}
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Ensure Patch Package Present on Selected Branch
+        run: |
+          if [ ! -f "engkr_tracer_vayu/patch_engkr_tracer_vayu.py" ]; then
+            echo "[*] engkr_tracer_vayu/ not found on branch '${{ inputs.target_branch }}' — fetching from workflow ref '${{ github.ref_name }}'..."
+            git fetch origin "${{ github.ref_name }}" --depth=1
+            git checkout "origin/${{ github.ref_name }}" -- engkr_tracer_vayu
+          fi
+          ls -la engkr_tracer_vayu/
+
+      - name: Install Build Dependencies & Cross-Compilers
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache cpio curl device-tree-compiler flex \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi git kmod libelf-dev \
+            libssl-dev llvm lld lz4 python3 rsync tar unzip wget xz-utils zip zlib1g-dev
+
+      - name: Clone crDroid Clang Toolchain (r547379) & AnyKernel3
+        run: |
+          git clone --depth=1 --single-branch -b 15.0 \
+            https://gitlab.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-r547379.git \
+            "${RUNNER_TEMP}/clang"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "${RUNNER_TEMP}/AnyKernel3"
+          "${RUNNER_TEMP}/clang/bin/clang" --version | head -n 2
+
+      - name: Verify KernelSU & SUSFS Presence in Branch
+        run: |
+          echo "=== Kernel Version ==="
+          head -n 6 Makefile
+          echo "=== KernelSU Submodule ==="
+          ls -la drivers/kernelsu || true
+          ls -la KernelSU-Next/kernel KernelSU/kernel 2>/dev/null || true
+          echo "=== SUSFS Header ==="
+          grep -E "SUSFS_VERSION|KSTAT_SPOOF_CTIME" include/linux/susfs.h
+
+      - name: Inject engkr_tracer + Phase P3 Kernel Hooks & Build Static engkr_ctl
+        run: |
+          python3 engkr_tracer_vayu/patch_engkr_tracer_vayu.py --kernel-dir .
+          python3 engkr_tracer_vayu/patch_p3_stealth_vayu.py --kernel-dir .
+          mkdir -p build_artifacts
+          aarch64-linux-gnu-gcc -static -O2 -Wall \
+            -I engkr_tracer_vayu \
+            engkr_tracer_vayu/engkr_ctl.c \
+            -o build_artifacts/engkr_ctl
+          chmod +x build_artifacts/engkr_ctl
+          file build_artifacts/engkr_ctl
+
+      - name: Harden vayu_defconfig (KSU + Full SUSFS + Kallsyms + LocalVersion)
+        run: |
+          DEF="arch/arm64/configs/vayu_defconfig"
+          ensure_cfg() {
+            local key="$1"
+            local val="$2"
+            sed -i "/^${key}=/d; /^# ${key} is not set/d" "$DEF"
+            if [ "$val" = "n" ]; then
+              echo "# ${key} is not set" >> "$DEF"
+            else
+              echo "${key}=${val}" >> "$DEF"
+            fi
+          }
+          ensure_cfg CONFIG_LOCALVERSION "\"${{ inputs.localversion_tag }}\""
+          ensure_cfg CONFIG_KALLSYMS y
+          ensure_cfg CONFIG_KALLSYMS_ALL y
+          ensure_cfg CONFIG_OVERLAY_FS y
+          ensure_cfg CONFIG_TMPFS_XATTR y
+          ensure_cfg CONFIG_TMPFS_POSIX_ACL y
+          ensure_cfg CONFIG_KSU y
+          ensure_cfg CONFIG_KSU_SUSFS y
+          ensure_cfg CONFIG_KSU_SUSFS_SUS_PATH y
+          ensure_cfg CONFIG_KSU_SUSFS_SUS_MOUNT y
+          ensure_cfg CONFIG_KSU_SUSFS_SUS_KSTAT y
+          ensure_cfg CONFIG_KSU_SUSFS_TRY_UMOUNT y
+          ensure_cfg CONFIG_KSU_SUSFS_SPOOF_UNAME y
+          ensure_cfg CONFIG_KSU_SUSFS_ENABLE_LOG y
+          ensure_cfg CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS y
+          ensure_cfg CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG y
+          ensure_cfg CONFIG_KSU_SUSFS_OPEN_REDIRECT y
+          ensure_cfg CONFIG_KSU_SUSFS_SUS_MAP y
+          if [ "${{ inputs.disable_lto_for_speed }}" = "true" ]; then
+            ensure_cfg CONFIG_LTO n
+            ensure_cfg CONFIG_LTO_CLANG n
+            ensure_cfg CONFIG_LTO_CLANG_THIN n
+            ensure_cfg CONFIG_LTO_NONE y
+          fi
+          echo "=== Key defconfig entries ==="
+          grep -E "^CONFIG_(LOCALVERSION|KSU|KPROBES|LTO|KALLSYMS)" "$DEF" | tail -n 30
+
+      - name: Compile Vayu Kernel (Clang LLVM=1)
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER="engkr"
+          export KBUILD_BUILD_HOST="WeSuiteVayu"
+          export PATH="${RUNNER_TEMP}/clang/bin:${PATH}"
+
+          rm -rf out
+          mkdir -p out
+
+          make -j$(nproc --all) O=out ARCH=arm64 vayu_defconfig
+
+          make -j$(nproc --all) \
+            O=out \
+            ARCH=arm64 \
+            SUBARCH=arm64 \
+            DTC_EXT=dtc \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            STRIP=llvm-strip \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            READELF=llvm-readelf \
+            HOSTCC=clang \
+            HOSTCXX=clang++ \
+            HOSTAR=llvm-ar \
+            HOSTLD=ld.lld \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CC="ccache clang"
+
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/dtbo.img out/arch/arm64/boot/dtb.img 2>/dev/null || true
+          test -f out/arch/arm64/boot/Image
+
+      - name: Self-Audit Compiled vmlinux Symbols (Phase 4 + SUSFS + KSU Gate)
+        run: |
+          NM="${RUNNER_TEMP}/clang/bin/llvm-nm"
+          OUT="build_artifacts/build_symbols_check.txt"
+          {
+            echo "=== Branch: ${{ inputs.target_branch }} ==="
+            echo "=== Kernel Release ==="
+            cat out/include/config/kernel.release
+            echo "=== Required Symbols in vmlinux ==="
+            "$NM" out/vmlinux | grep -E " (__engkr_spoof_statfs_fsid|__engkr_spoof_neigh_lladdr|__engkr_spoof_arp_raw|engkr_handle_prctl|susfs_add_sus_kstat|ksu_init)$"
+          } | tee "$OUT"
+
+          for sym in __engkr_spoof_statfs_fsid __engkr_spoof_neigh_lladdr __engkr_spoof_arp_raw engkr_handle_prctl susfs_add_sus_kstat; do
+            grep -q " ${sym}$" "$OUT" || { echo "[-] FATAL: Missing symbol ${sym} in vmlinux!"; exit 1; }
+          done
+          echo "[OK] All 5 required Phase 4 + SUSFS symbols verified in vmlinux!"
+
+      - name: Package Two AnyKernel3 Flashable ZIPs (ImageOnly + WithDTBO)
+        run: |
+          STAMP="$(date +%Y%m%d-%H%M)"
+          BR_CLEAN="$(echo '${{ inputs.target_branch }}' | tr '/' '_')"
+          AK_DIR="${RUNNER_TEMP}/AnyKernel3"
+
+          cat << 'EOF' > "${AK_DIR}/anykernel.sh"
+          ### AnyKernel3 Ramdisk Mod Script — Poco X3 Pro (vayu / bhima)
+          properties() { '
+          kernel.string=WeSuite Vayu Kernel (KSU-Next + SUSFS + Phase4)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=vayu
+          device.name2=bhima
+          supported.versions=11 - 17
+          supported.patchlevels=
+          '; }
+
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+
+          rm -rf "${AK_DIR}/.git" "${AK_DIR}/Image"* "${AK_DIR}/dtb"* "${AK_DIR}/dtbo"* "${AK_DIR}/"*.zip
+          cp out/arch/arm64/boot/Image "${AK_DIR}/Image"
+          [ -f out/arch/arm64/boot/dtb.img ] && cp out/arch/arm64/boot/dtb.img "${AK_DIR}/dtb"
+
+          # ZIP 1: Image + dtb ONLY (Safest first flash on crDroid 7.21 Android 11 — keeps stock ROM dtbo!)
+          ZIP1="WeSuite-Vayu-${BR_CLEAN}-Phase4-KeepStockDTBO-${STAMP}.zip"
+          (cd "${AK_DIR}" && zip -r9 "${GITHUB_WORKSPACE}/build_artifacts/${ZIP1}" . -x "*.md")
+
+          # ZIP 2: Image + dtb + dtbo.img (Full package if stock dtbo has issues)
+          if [ -f out/arch/arm64/boot/dtbo.img ]; then
+            cp out/arch/arm64/boot/dtbo.img "${AK_DIR}/dtbo.img"
+            ZIP2="WeSuite-Vayu-${BR_CLEAN}-Phase4-WithDTBO-${STAMP}.zip"
+            (cd "${AK_DIR}" && zip -r9 "${GITHUB_WORKSPACE}/build_artifacts/${ZIP2}" . -x "*.md")
+          fi
+
+          cp out/.config build_artifacts/vayu_final.config
+          sha256sum build_artifacts/* | tee build_artifacts/SHA256SUMS_CI.txt
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WeSuite-Vayu-${{ inputs.target_branch }}-Phase4-Kernel
+          path: build_artifacts/
+          retention-days: 30
