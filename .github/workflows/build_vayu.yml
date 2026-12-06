@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target_branch:
-        description: "Fork branch to build (RECOMMENDED: 16-ksu = KSU-Next + SUSFS v2.3.0; fallback: 16-miui-ksu = MIUI/A11 vendor KSU-Next + SUSFS v2.0.0; or 17-ksu = vanilla KSU + SUSFS v2.4.0)"
+        description: "Upstream vayu branch to build (RECOMMENDED: 16-ksu = KSU-Next + SUSFS v2.3.0; fallback: 16-miui-ksu = MIUI/A11 vendor KSU-Next + SUSFS v2.0.0; or 17-ksu = vanilla KSU + SUSFS v2.4.0)"
         required: true
         default: "16-ksu"
         type: choice
@@ -34,21 +34,24 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
           df -h
 
-      - name: Checkout Target Kernel Branch (With Submodules)
+      - name: Checkout Fork Patch Package (Current Branch)
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.target_branch }}
-          submodules: recursive
+          path: fork_repo
           fetch-depth: 1
 
-      - name: Ensure Patch Package Present on Selected Branch
+      - name: Clone Target Kernel Branch From Upstream (With Submodules)
         run: |
-          if [ ! -f "engkr_tracer_vayu/patch_engkr_tracer_vayu.py" ]; then
-            echo "[*] engkr_tracer_vayu/ not found on branch '${{ inputs.target_branch }}' — fetching from workflow ref '${{ github.ref_name }}'..."
-            git fetch origin "${{ github.ref_name }}" --depth=1
-            git checkout "origin/${{ github.ref_name }}" -- engkr_tracer_vayu
-          fi
-          ls -la engkr_tracer_vayu/
+          test -f fork_repo/engkr_tracer_vayu/patch_engkr_tracer_vayu.py || {
+            echo "[-] FATAL: engkr_tracer_vayu/ missing in fork_repo (branch ${{ github.ref_name }})!"
+            exit 1
+          }
+          echo "[*] Cloning AnymoreProject/android_kernel_vayu branch '${{ inputs.target_branch }}' with submodules..."
+          git clone --depth=1 --single-branch --branch "${{ inputs.target_branch }}" \
+            --recurse-submodules --shallow-submodules \
+            https://github.com/AnymoreProject/android_kernel_vayu.git kernel
+          cp -r fork_repo/engkr_tracer_vayu kernel/engkr_tracer_vayu
+          ls -la kernel/engkr_tracer_vayu/
 
       - name: Install Build Dependencies & Cross-Compilers
         env:
@@ -69,6 +72,7 @@ jobs:
           "${RUNNER_TEMP}/clang/bin/clang" --version | head -n 2
 
       - name: Verify KernelSU & SUSFS Presence in Branch
+        working-directory: kernel
         run: |
           echo "=== Kernel Version ==="
           head -n 6 Makefile
@@ -79,18 +83,20 @@ jobs:
           grep -E "SUSFS_VERSION|KSTAT_SPOOF_CTIME" include/linux/susfs.h
 
       - name: Inject engkr_tracer + Phase P3 Kernel Hooks & Build Static engkr_ctl
+        working-directory: kernel
         run: |
           python3 engkr_tracer_vayu/patch_engkr_tracer_vayu.py --kernel-dir .
           python3 engkr_tracer_vayu/patch_p3_stealth_vayu.py --kernel-dir .
-          mkdir -p build_artifacts
+          mkdir -p "${GITHUB_WORKSPACE}/build_artifacts"
           aarch64-linux-gnu-gcc -static -O2 -Wall \
             -I engkr_tracer_vayu \
             engkr_tracer_vayu/engkr_ctl.c \
-            -o build_artifacts/engkr_ctl
-          chmod +x build_artifacts/engkr_ctl
-          file build_artifacts/engkr_ctl
+            -o "${GITHUB_WORKSPACE}/build_artifacts/engkr_ctl"
+          chmod +x "${GITHUB_WORKSPACE}/build_artifacts/engkr_ctl"
+          file "${GITHUB_WORKSPACE}/build_artifacts/engkr_ctl"
 
       - name: Harden vayu_defconfig (KSU + Full SUSFS + Kallsyms + LocalVersion)
+        working-directory: kernel
         run: |
           DEF="arch/arm64/configs/vayu_defconfig"
           ensure_cfg() {
@@ -131,6 +137,7 @@ jobs:
           grep -E "^CONFIG_(LOCALVERSION|KSU|KPROBES|LTO|KALLSYMS)" "$DEF" | tail -n 30
 
       - name: Compile Vayu Kernel (Clang LLVM=1)
+        working-directory: kernel
         run: |
           export ARCH=arm64
           export SUBARCH=arm64
@@ -171,9 +178,10 @@ jobs:
           test -f out/arch/arm64/boot/Image
 
       - name: Self-Audit Compiled vmlinux Symbols (Phase 4 + SUSFS + KSU Gate)
+        working-directory: kernel
         run: |
           NM="${RUNNER_TEMP}/clang/bin/llvm-nm"
-          OUT="build_artifacts/build_symbols_check.txt"
+          OUT="${GITHUB_WORKSPACE}/build_artifacts/build_symbols_check.txt"
           {
             echo "=== Branch: ${{ inputs.target_branch }} ==="
             echo "=== Kernel Release ==="
@@ -188,6 +196,7 @@ jobs:
           echo "[OK] All 5 required Phase 4 + SUSFS symbols verified in vmlinux!"
 
       - name: Package Two AnyKernel3 Flashable ZIPs (ImageOnly + WithDTBO)
+        working-directory: kernel
         run: |
           STAMP="$(date +%Y%m%d-%H%M)"
           BR_CLEAN="$(echo '${{ inputs.target_branch }}' | tr '/' '_')"
@@ -234,8 +243,8 @@ jobs:
             (cd "${AK_DIR}" && zip -r9 "${GITHUB_WORKSPACE}/build_artifacts/${ZIP2}" . -x "*.md")
           fi
 
-          cp out/.config build_artifacts/vayu_final.config
-          sha256sum build_artifacts/* | tee build_artifacts/SHA256SUMS_CI.txt
+          cp out/.config "${GITHUB_WORKSPACE}/build_artifacts/vayu_final.config"
+          sha256sum "${GITHUB_WORKSPACE}/build_artifacts/"* | tee "${GITHUB_WORKSPACE}/build_artifacts/SHA256SUMS_CI.txt"
 
       - name: Upload Kernel Artifacts
         uses: actions/upload-artifact@v4
