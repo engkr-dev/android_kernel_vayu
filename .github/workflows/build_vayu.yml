@@ -48,8 +48,14 @@ jobs:
           }
           echo "[*] Cloning AnymoreProject/android_kernel_vayu branch '${{ inputs.target_branch }}' with submodules..."
           git clone --depth=1 --single-branch --branch "${{ inputs.target_branch }}" \
-            --recurse-submodules --shallow-submodules \
+            --recurse-submodules \
             https://github.com/AnymoreProject/android_kernel_vayu.git kernel
+          # Ensure full git history inside KernelSU-Next/KernelSU so KSU_VERSION = 30000 + commit_count + 200 (>= 33110)
+          for kdir in kernel/KernelSU-Next kernel/KernelSU; do
+            if [ -d "$kdir" ] && git -C "$kdir" rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
+              git -C "$kdir" fetch --unshallow
+            fi
+          done
           cp -r fork_repo/engkr_tracer_vayu kernel/engkr_tracer_vayu
           ls -la kernel/engkr_tracer_vayu/
 
@@ -76,9 +82,20 @@ jobs:
         run: |
           echo "=== Kernel Version ==="
           head -n 6 Makefile
-          echo "=== KernelSU Submodule ==="
+          echo "=== KernelSU Submodule & Real Commit Count ==="
           ls -la drivers/kernelsu || true
           ls -la KernelSU-Next/kernel KernelSU/kernel 2>/dev/null || true
+          for kdir in KernelSU-Next KernelSU; do
+            if [ -d "$kdir" ]; then
+              CNT=$(git -C "$kdir" rev-list --count HEAD)
+              KVER=$((30000 + CNT + 200))
+              echo "[+] $kdir commit_count=$CNT -> expected KSU_VERSION=$KVER"
+              if [ "$CNT" -lt 1000 ]; then
+                echo "[-] FATAL: $kdir is still shallow (count=$CNT), KSU_VERSION would be too low!"
+                exit 1
+              fi
+            fi
+          done
           echo "=== SUSFS Header ==="
           grep -E "SUSFS_VERSION|KSTAT_SPOOF_CTIME" include/linux/susfs.h
 
@@ -215,17 +232,18 @@ jobs:
           device.name2=bhima
           supported.versions=11 - 17
           supported.patchlevels=
+          supported.vendorpatchlevels=
           '; }
 
-          block=/dev/block/bootdevice/by-name/boot;
-          is_slot_device=0;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=auto;
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
 
           . tools/ak3-core.sh;
 
-          dump_boot;
-          write_boot;
+          split_boot;
+          flash_boot;
           EOF
 
           rm -rf "${AK_DIR}/.git" "${AK_DIR}/Image"* "${AK_DIR}/dtb"* "${AK_DIR}/dtbo"* "${AK_DIR}/"*.zip
