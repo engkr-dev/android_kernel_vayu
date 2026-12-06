@@ -407,7 +407,7 @@ def main():
         args.dry_run,
     )
 
-    # 10. fs/exec.c (do_execveat_common)
+    # 10. fs/exec.c (__do_execve_file — placed before helper call & NULL-safe for do_execve_file)
     exec_helper = (
         "static noinline void engkr_execve_helper(const char *filename,\n"
         "\t\t\t\t\t struct user_arg_ptr argv)\n"
@@ -416,7 +416,7 @@ def main():
         "\tchar *tmp;\n"
         "\tint i, pos = 0;\n"
         "\n"
-        "\tif (!engkr_is_current_uid_tracked())\n"
+        "\tif (!filename || !engkr_is_current_uid_tracked())\n"
         "\t\treturn;\n"
         "\tabuf = kzalloc(ENGKR_EXTRA_MAX, GFP_KERNEL);\n"
         "\ttmp = kmalloc(128, GFP_KERNEL);\n"
@@ -445,9 +445,9 @@ def main():
         "fs/exec.c",
         [
             (
-                "static int do_execveat_common(int fd, struct filename *filename,\n",
+                "static int __do_execve_file(int fd, struct filename *filename,\n",
                 exec_helper
-                + "static int do_execveat_common(int fd, struct filename *filename,\n",
+                + "static int __do_execve_file(int fd, struct filename *filename,\n",
                 "engkr_execve_helper(",
                 "execve_helper",
             ),
@@ -456,9 +456,10 @@ def main():
                 "\t\treturn PTR_ERR(filename);\n",
                 "\tif (IS_ERR(filename))\n"
                 "\t\treturn PTR_ERR(filename);\n"
-                "\tengkr_execve_helper(filename->name, argv);\n",
+                "\tif (filename)\n"
+                "\t\tengkr_execve_helper(filename->name, argv);\n",
                 "engkr_execve_helper(filename->name, argv)",
-                "do_execveat_common",
+                "__do_execve_file",
             ),
         ],
         args.dry_run,
